@@ -28,6 +28,7 @@ Devin / clients ──► sfrag-api (/mcp, /search) ──► LiteLLM /embedding
 | `k8s/optional/ingress.yaml` | Exposes the API/MCP endpoint outside the cluster |
 | `k8s/base/` | Namespace, ConfigMaps, pgvector StatefulSet + NetworkPolicy, API Deployment, nightly CronJob |
 | `k8s/jobs/embed-job.yaml` | Job template CI fills in per run |
+| `scripts/mirror-images.sh` | Mirrors required third-party images (`pgvector`, `python`, `k8s`, `docker`) into Artifactory |
 | `ci/rag.gitlab-ci.yml` | test → build → deploy → index |
 
 ## How indexing works
@@ -52,18 +53,30 @@ Devin / clients ──► sfrag-api (/mcp, /search) ──► LiteLLM /embedding
    include:
      - local: rag/ci/rag.gitlab-ci.yml
    ```
-2. **Cluster access.** Install the [GitLab agent for Kubernetes](https://docs.gitlab.com/ee/user/clusters/agent/)
+2. **Artifactory registry.** All CI jobs and Kubernetes pods pull exclusively from your Artifactory namespace.
+   - Set `ARTIFACTORY_REGISTRY` (e.g. `artifactory.example.com`), `ARTIFACTORY_NAMESPACE` (e.g. `docker-local/sfrag`), and `UPSTREAM_REGISTRY` (e.g. `${ARTIFACTORY_REGISTRY}/dockerhub-remote`) in `ci/rag.gitlab-ci.yml` or CI/CD variables.
+   - Add masked CI/CD variables `ARTIFACTORY_USER`, `ARTIFACTORY_PASSWORD`, and `DOCKER_AUTH_CONFIG` (so GitLab Runner can pull job and service images from Artifactory).
+   - Seed your Artifactory namespace once from a machine/runner with access to your upstream/remote Docker Hub proxy:
+     ```bash
+     ARTIFACTORY_REGISTRY=artifactory.example.com \
+     ARTIFACTORY_NAMESPACE=docker-local/sfrag \
+     UPSTREAM_REGISTRY=artifactory.example.com/dockerhub-remote \
+     ARTIFACTORY_USER=... ARTIFACTORY_PASSWORD=... \
+       sh rag/scripts/mirror-images.sh
+     ```
+     When bumping image tags later, run the manual **`rag:mirror-images`** CI job.
+3. **Cluster access.** Install the [GitLab agent for Kubernetes](https://docs.gitlab.com/ee/user/clusters/agent/)
    and authorize it for this project. Set the CI/CD variable `KUBE_CONTEXT` to `<agent-project-path>:<agent-name>`.
-   Set `KUBECTL_IMAGE` to the `alpine/k8s` tag that matches your cluster's minor version (default `alpine/k8s:1.36.7`).
-3. **Edit `k8s/base/config.yaml`.** Set `GITLAB_REPO_URL`, `EMBEDDING_BASE_URL`, `EMBEDDING_MODEL` and `EMBEDDING_DIM`
+   Set `KUBECTL_TAG` to the `alpine/k8s` tag that matches your cluster's minor version (default `1.36.7`).
+4. **Edit `k8s/base/config.yaml`.** Set `GITLAB_REPO_URL`, `EMBEDDING_BASE_URL`, `EMBEDDING_MODEL` and `EMBEDDING_DIM`
    (see [LiteLLM](#litellm) below), plus `storageClassName` in `pgvector.yaml` if needed.
-4. **Create secrets** (see `k8s/secrets.example.yaml`):
+5. **Create secrets** (see `k8s/secrets.example.yaml`):
    - `sfrag-db`: `POSTGRES_USER`, `POSTGRES_PASSWORD`, `SFRAG_READER_PASSWORD`
    - `sfrag-gitlab`: a project deploy token with `read_repository`
    - `sfrag-api`: `API_TOKENS`, the bearer token(s) clients and Devin use (comma-separated)
    - `sfrag-llm`: `EMBEDDING_API_KEY` (required) and `LLM_API_KEY` (only for `/ask`), both LiteLLM virtual keys
-   - an `imagePullSecret` for the GitLab registry if the cluster can't pull from it already
-5. Merge to main. The first pipeline builds the image, deploys pgvector and the API, and runs the first full index.
+   - `sfrag-artifactory`: `docker-registry` image pull secret for `ARTIFACTORY_REGISTRY` (referenced by all pods)
+6. Merge to main. The first pipeline builds and pushes `sfrag` to Artifactory, deploys pgvector and the API from Artifactory, and runs the first full index.
 
 The API connects as `sfrag_reader`, which is created by the init script and is SELECT-only. Only the Job's role can write.
 The init script runs **only on first start with an empty volume**. If you're pointing at an existing database,

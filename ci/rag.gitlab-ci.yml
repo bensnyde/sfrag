@@ -8,11 +8,28 @@
 #
 # Cluster access uses the GitLab agent for Kubernetes. Set KUBE_CONTEXT as a CI/CD variable,
 # e.g. "your-group/salescloud:sfrag-agent" (<agent config project path>:<agent name>).
+#
+# All container images are mirrored into and pulled exclusively from Artifactory.
+# Configure these masked CI/CD variables in GitLab:
+#   ARTIFACTORY_USER, ARTIFACTORY_PASSWORD  - credentials to pull/push images in Artifactory
+#   DOCKER_AUTH_CONFIG                      - Docker auth JSON so GitLab Runner can pull job/service images from Artifactory
 
 variables:
-  RAG_IMAGE: $CI_REGISTRY_IMAGE/sfrag
+  ARTIFACTORY_REGISTRY: artifactory.example.com
+  ARTIFACTORY_NAMESPACE: docker-local/sfrag
+  UPSTREAM_REGISTRY: ${ARTIFACTORY_REGISTRY}/dockerhub-remote
+  PGVECTOR_TAG: "0.8.7-pg16"
+  PYTHON_TAG: "3.12-slim"
+  KUBECTL_TAG: "1.36.7"
+  DOCKER_TAG: "27"
+  TARGET_PLATFORM: linux/amd64
   RAG_NAMESPACE: sfrag
-  KUBECTL_IMAGE: alpine/k8s:1.36.7
+  RAG_IMAGE: "${ARTIFACTORY_REGISTRY}/${ARTIFACTORY_NAMESPACE}/sfrag"
+  PGVECTOR_IMAGE: "${ARTIFACTORY_REGISTRY}/${ARTIFACTORY_NAMESPACE}/pgvector:${PGVECTOR_TAG}"
+  PYTHON_IMAGE: "${ARTIFACTORY_REGISTRY}/${ARTIFACTORY_NAMESPACE}/python:${PYTHON_TAG}"
+  KUBECTL_IMAGE: "${ARTIFACTORY_REGISTRY}/${ARTIFACTORY_NAMESPACE}/k8s:${KUBECTL_TAG}"
+  DOCKER_IMAGE: "${ARTIFACTORY_REGISTRY}/${ARTIFACTORY_NAMESPACE}/docker:${DOCKER_TAG}"
+  DOCKER_DIND_IMAGE: "${ARTIFACTORY_REGISTRY}/${ARTIFACTORY_NAMESPACE}/docker:${DOCKER_TAG}-dind"
 
 .rag_tag: &rag_tag
   # Image tag = content hash of rag/, so it only changes when the RAG code changes.
@@ -25,18 +42,28 @@ variables:
   changes: [rag/**/*]
 
 .rag_kubectl:
-  # alpine/k8s ships kubectl + sh; it has no `latest` tag, so match your cluster's minor version.
+  # alpine/k8s mirrored to Artifactory; it has no `latest` tag, so match your cluster's minor version.
   image:
     name: ${KUBECTL_IMAGE}
     entrypoint: [""]
   before_script:
     - kubectl config use-context "$KUBE_CONTEXT"
 
+.rag_docker:
+  image: ${DOCKER_IMAGE}
+  services:
+    - name: ${DOCKER_DIND_IMAGE}
+      alias: docker
+  variables:
+    DOCKER_TLS_CERTDIR: "/certs"
+  before_script:
+    - printf '%s\n' "$ARTIFACTORY_PASSWORD" | docker login -u "$ARTIFACTORY_USER" --password-stdin "$ARTIFACTORY_REGISTRY"
+
 rag:test:
   stage: test
-  image: python:3.12-slim
+  image: ${PYTHON_IMAGE}
   services:
-    - name: pgvector/pgvector:0.8.7-pg16
+    - name: ${PGVECTOR_IMAGE}
       alias: pgvector
   variables:
     POSTGRES_DB: sfrag_test
@@ -55,20 +82,30 @@ rag:test:
       changes: [rag/**/*]
     - *rag_on_main_when_changed
 
+rag:mirror-images:
+  stage: build
+  extends: .rag_docker
+  script:
+    - sh rag/scripts/mirror-images.sh
+  rules:
+    - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
+      when: manual
+      allow_failure: true
+    - if: $CI_PIPELINE_SOURCE == "merge_request_event"
+      when: manual
+      allow_failure: true
+
 rag:build:
   stage: build
-  image: docker:27
-  services: [docker:27-dind]
-  variables:
-    DOCKER_TLS_CERTDIR: "/certs"
+  extends: .rag_docker
   script:
     - *rag_tag
-    - echo "$CI_REGISTRY_PASSWORD" | docker login -u "$CI_REGISTRY_USER" --password-stdin "$CI_REGISTRY"
+    - sh rag/scripts/mirror-images.sh pgvector
     - |
       if docker manifest inspect "${RAG_IMAGE}:${RAG_TAG}" >/dev/null 2>&1; then
         echo "image already exists, skipping build"
       else
-        docker build -t "${RAG_IMAGE}:${RAG_TAG}" rag
+        docker build --platform "${TARGET_PLATFORM}" --build-arg "PYTHON_IMAGE=${PYTHON_IMAGE}" -t "${RAG_IMAGE}:${RAG_TAG}" rag
         docker push "${RAG_IMAGE}:${RAG_TAG}"
       fi
   rules:
@@ -89,6 +126,9 @@ rag:deploy:
         - name: sfrag
           newName: ${RAG_IMAGE}
           newTag: "${RAG_TAG}"
+        - name: pgvector/pgvector
+          newName: ${ARTIFACTORY_REGISTRY}/${ARTIFACTORY_NAMESPACE}/pgvector
+          newTag: "${PGVECTOR_TAG}"
       EOF
     - kubectl apply -k .rag-overlay
     # envFrom doesn't pick up ConfigMap/Secret edits on its own; restart so the API sees new settings.

@@ -30,6 +30,8 @@ spec:
             fsGroup: 10001
             seccompProfile:
               type: RuntimeDefault
+          imagePullSecrets:
+          - name: sfrag-artifactory
           initContainers:
           - name: checkout
             image: sfrag
