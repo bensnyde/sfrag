@@ -1,0 +1,49 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: sfrag-config
+data:
+  # --- source repo (cloned by the embedding Job) ---
+  GITLAB_REPO_URL: "https://gitlab.example.com/your-group/salescloud.git"   # CHANGE ME
+  GIT_DEFAULT_BRANCH: "main"
+  # --- database (libpq env vars) ---
+  PGHOST: "sfrag-pgvector"
+  PGPORT: "5432"
+  PGDATABASE: "sfrag"
+  TABLE_PREFIX: "sfrag"
+  HNSW_EF_SEARCH: "100"
+  # --- embeddings via LiteLLM proxy (OpenAI-compatible /embeddings) ---
+  EMBEDDING_PROVIDER: "litellm"
+  EMBEDDING_BASE_URL: "http://litellm.litellm.svc.cluster.local:4000"   # CHANGE ME: your proxy's in-cluster URL
+  EMBEDDING_MODEL: "text-embedding-3-small"   # CHANGE ME: the model_name alias in the LiteLLM config
+  EMBEDDING_DIM: "1536"                       # must match the model's output size (max 2000 for HNSW)
+  EMBEDDING_SEND_DIMENSIONS: "false"          # "true" to have text-embedding-3-* return EMBEDDING_DIM dims
+  EMBEDDING_BATCH_SIZE: "64"
+  EMBEDDING_QUERY_PREFIX: ""
+  EMBEDDING_EXTRA_PARAMS: '{"metadata": {"tags": ["sfrag"]}}'   # shows up in LiteLLM spend logs
+  EMBEDDING_MAX_RETRIES: "5"
+  CHUNK_MAX_CHARS: "1500"
+  CHUNK_OVERLAP_CHARS: "200"
+  # --- generation for /ask, also through LiteLLM (leave LLM_MODEL blank for search-only) ---
+  LLM_BASE_URL: "http://litellm.litellm.svc.cluster.local:4000"
+  LLM_MODEL: ""                               # e.g. the chat model alias in the LiteLLM config
+  LOG_LEVEL: "INFO"
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: sfrag-pg-init
+data:
+  # Runs once, on the first start with an empty data directory.
+  10-sfrag.sh: |
+    #!/bin/bash
+    set -euo pipefail
+    psql -v ON_ERROR_STOP=1 --username "$POSTGRES_USER" --dbname "$POSTGRES_DB" \
+         -v reader_pw="$SFRAG_READER_PASSWORD" <<'SQL'
+    CREATE EXTENSION IF NOT EXISTS vector;
+    CREATE ROLE sfrag_reader LOGIN PASSWORD :'reader_pw';
+    SELECT format('GRANT CONNECT ON DATABASE %I TO sfrag_reader', current_database()) \gexec
+    GRANT USAGE ON SCHEMA public TO sfrag_reader;
+    -- Tables the ingest Job creates later become readable by the API role automatically.
+    ALTER DEFAULT PRIVILEGES IN SCHEMA public GRANT SELECT ON TABLES TO sfrag_reader;
+    SQL

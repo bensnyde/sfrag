@@ -1,0 +1,147 @@
+# RAG pipeline jobs. Include from the repo's root .gitlab-ci.yml:
+#
+#   include:
+#     - local: rag/ci/rag.gitlab-ci.yml
+#
+# and make sure the root file has these stages (add to any you already have):
+#   stages: [test, build, deploy, index]
+#
+# Cluster access uses the GitLab agent for Kubernetes. Set KUBE_CONTEXT as a CI/CD variable,
+# e.g. "your-group/salescloud:sfrag-agent" (<agent config project path>:<agent name>).
+
+variables:
+  RAG_IMAGE: $CI_REGISTRY_IMAGE/sfrag
+  RAG_NAMESPACE: sfrag
+  KUBECTL_IMAGE: alpine/k8s:1.36.7
+
+.rag_tag: &rag_tag
+  # Image tag = content hash of rag/, so it only changes when the RAG code changes.
+  # (Plain coreutils/busybox, because the docker and kubectl images don't ship git.)
+  - export RAG_TAG="$(cd rag && find . -type f | LC_ALL=C sort | while IFS= read -r f; do sha256sum "$f"; done | sha256sum | cut -c1-12)"
+  - echo "RAG image ${RAG_IMAGE}:${RAG_TAG}"
+
+.rag_on_main_when_changed: &rag_on_main_when_changed
+  if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
+  changes: [rag/**/*]
+
+.rag_kubectl:
+  # alpine/k8s ships kubectl + sh; it has no `latest` tag, so match your cluster's minor version.
+  image:
+    name: ${KUBECTL_IMAGE}
+    entrypoint: [""]
+  before_script:
+    - kubectl config use-context "$KUBE_CONTEXT"
+
+rag:test:
+  stage: test
+  image: python:3.12-slim
+  services:
+    - name: pgvector/pgvector:0.8.7-pg16
+      alias: pgvector
+  variables:
+    POSTGRES_DB: sfrag_test
+    POSTGRES_USER: postgres
+    POSTGRES_PASSWORD: test
+    PGHOST: pgvector
+    PGUSER: postgres
+    PGPASSWORD: test
+    PGDATABASE: sfrag_test
+  script:
+    - cd rag
+    - pip install -q -r requirements-test.txt
+    - python -m pytest -q
+  rules:
+    - if: $CI_PIPELINE_SOURCE == "merge_request_event"
+      changes: [rag/**/*]
+    - *rag_on_main_when_changed
+
+rag:build:
+  stage: build
+  image: docker:27
+  services: [docker:27-dind]
+  variables:
+    DOCKER_TLS_CERTDIR: "/certs"
+  script:
+    - *rag_tag
+    - echo "$CI_REGISTRY_PASSWORD" | docker login -u "$CI_REGISTRY_USER" --password-stdin "$CI_REGISTRY"
+    - |
+      if docker manifest inspect "${RAG_IMAGE}:${RAG_TAG}" >/dev/null 2>&1; then
+        echo "image already exists, skipping build"
+      else
+        docker build -t "${RAG_IMAGE}:${RAG_TAG}" rag
+        docker push "${RAG_IMAGE}:${RAG_TAG}"
+      fi
+  rules:
+    - *rag_on_main_when_changed
+
+rag:deploy:
+  stage: deploy
+  extends: .rag_kubectl
+  script:
+    - *rag_tag
+    - mkdir -p .rag-overlay
+    - |
+      cat > .rag-overlay/kustomization.yaml <<EOF
+      apiVersion: kustomize.config.k8s.io/v1beta1
+      kind: Kustomization
+      resources: [../rag/k8s/base]
+      images:
+        - name: sfrag
+          newName: ${RAG_IMAGE}
+          newTag: "${RAG_TAG}"
+      EOF
+    - kubectl apply -k .rag-overlay
+    # envFrom doesn't pick up ConfigMap/Secret edits on its own; restart so the API sees new settings.
+    - kubectl -n "$RAG_NAMESPACE" rollout restart deployment/sfrag-api
+    - kubectl -n "$RAG_NAMESPACE" rollout status statefulset/sfrag-pgvector --timeout=5m
+    - kubectl -n "$RAG_NAMESPACE" rollout status deployment/sfrag-api --timeout=5m
+  rules:
+    - *rag_on_main_when_changed
+
+# Re-embed on every merge to the default branch: Apex/LWC/metadata changes are what feed the index.
+.rag_index:
+  stage: index
+  extends: .rag_kubectl
+  resource_group: sfrag-index      # one embedding Job at a time
+  variables:
+    REINDEX: "false"
+  script:
+    - *rag_tag
+    - export JOB_NAME="sfrag-embed-${CI_PIPELINE_IID}-${CI_JOB_ID}"
+    - |
+      sed -e "s|__JOB_NAME__|${JOB_NAME}|" \
+          -e "s|__IMAGE__|${RAG_IMAGE}:${RAG_TAG}|g" \
+          -e "s|__GIT_REF__|${CI_COMMIT_SHA}|" \
+          -e "s|__REINDEX__|${REINDEX}|" \
+          rag/k8s/jobs/embed-job.yaml | kubectl apply -f -
+    - |
+      status=""
+      for i in $(seq 1 360); do
+        complete=$(kubectl -n "$RAG_NAMESPACE" get job "$JOB_NAME" -o jsonpath='{.status.conditions[?(@.type=="Complete")].status}')
+        failed=$(kubectl -n "$RAG_NAMESPACE" get job "$JOB_NAME" -o jsonpath='{.status.conditions[?(@.type=="Failed")].status}')
+        if [ "$complete" = "True" ]; then status=ok; break; fi
+        if [ "$failed" = "True" ]; then status=failed; break; fi
+        sleep 10
+      done
+      kubectl -n "$RAG_NAMESPACE" logs "job/${JOB_NAME}" -c checkout --tail=20 || true
+      kubectl -n "$RAG_NAMESPACE" logs "job/${JOB_NAME}" -c embed --tail=50 || true
+      echo "embedding job status: ${status:-timeout}"
+      [ "$status" = "ok" ]
+  needs:
+    - job: rag:deploy
+      optional: true
+
+rag:index:
+  extends: .rag_index
+  rules:
+    - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
+
+# Manual full rebuild, e.g. after changing EMBEDDING_MODEL / EMBEDDING_DIM.
+rag:reindex:
+  extends: .rag_index
+  variables:
+    REINDEX: "true"
+  rules:
+    - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
+      when: manual
+      allow_failure: true

@@ -1,0 +1,30 @@
+# Optional: expose sfrag-api (REST + /mcp) so Devin can reach it.
+#   kubectl apply -n sfrag -f rag/k8s/optional/ingress.yaml
+#
+# - Devin Desktop / Devin CLI on developer laptops: an INTERNAL ingress class reachable over VPN is enough.
+# - Devin cloud agent (app.devin.ai): sessions run on Cognition's infrastructure, so the host must be reachable from
+#   there. Decide with security whether that's a public endpoint (bearer token + TLS, ideally IP-allowlisted to
+#   Devin's egress addresses) or your Devin VPC/enterprise deployment. Every response contains repo source code.
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: sfrag-api
+  annotations:
+    nginx.ingress.kubernetes.io/proxy-read-timeout: "120"
+    # nginx.ingress.kubernetes.io/whitelist-source-range: "10.0.0.0/8"   # restrict callers if you can
+    # cert-manager.io/cluster-issuer: internal-ca
+spec:
+  ingressClassName: nginx-internal        # CHANGE ME
+  tls:
+    - hosts: [sfrag.example.internal]     # CHANGE ME
+      secretName: sfrag-api-tls
+  rules:
+    - host: sfrag.example.internal        # CHANGE ME
+      http:
+        paths:
+          - path: /
+            pathType: Prefix
+            backend:
+              service:
+                name: sfrag-api
+                port: {number: 80}

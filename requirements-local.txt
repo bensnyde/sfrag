@@ -1,0 +1,3 @@
+# Only for EMBEDDING_PROVIDER=local (image built with INCLUDE_LOCAL_MODEL=true).
+# torch (CPU wheel) is installed separately in the Dockerfile.
+sentence-transformers>=6.3,<7

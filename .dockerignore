@@ -1,0 +1,6 @@
+tests/
+k8s/
+ci/
+**/__pycache__/
+*.md
+.pytest_cache/

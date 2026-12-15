@@ -1,0 +1,11 @@
+{
+  "mcpServers": {
+    "salescloud-rag": {
+      "url": "https://sfrag.example.internal/mcp",
+      "transport": "http",
+      "headers": {
+        "Authorization": "Bearer PASTE-TOKEN-HERE"
+      }
+    }
+  }
+}

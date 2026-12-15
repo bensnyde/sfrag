@@ -1,0 +1,138 @@
+# Nightly re-sync against main. Incremental, so it is cheap when nothing changed.
+# Generated from k8s/jobs/embed-job.yaml; keep the two in step.
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  name: sfrag-embed-nightly
+  labels:
+    app.kubernetes.io/name: sfrag-embed
+    app.kubernetes.io/part-of: sfrag
+spec:
+  schedule: 17 6 * * *
+  timeZone: Etc/UTC
+  concurrencyPolicy: Forbid
+  successfulJobsHistoryLimit: 3
+  failedJobsHistoryLimit: 3
+  jobTemplate:
+    spec:
+      backoffLimit: 2
+      activeDeadlineSeconds: 3600
+      template:
+        metadata:
+          labels:
+            app.kubernetes.io/name: sfrag-embed
+            app.kubernetes.io/part-of: sfrag
+        spec:
+          restartPolicy: Never
+          securityContext:
+            runAsNonRoot: true
+            runAsUser: 10001
+            fsGroup: 10001
+            seccompProfile:
+              type: RuntimeDefault
+          initContainers:
+          - name: checkout
+            image: sfrag
+            command:
+            - /bin/sh
+            - -c
+            args:
+            - "set -eu\ncd /workspace\ngit init -q repo && cd repo\ngit remote add origin \"$GITLAB_REPO_URL\"\n# Credentials\
+              \ via a helper so the token never lands in .git/config or the process list.\ngit -c credential.helper='!f()\
+              \ { printf \"username=%s\\npassword=%s\\n\" \"$GITLAB_DEPLOY_USER\" \"$GITLAB_DEPLOY_TOKEN\"; }; f' \\\n    fetch -q --depth\
+              \ 1 origin \"$GIT_REF\"\ngit checkout -q FETCH_HEAD\ngit rev-parse HEAD > /workspace/sha\necho \"checked out\
+              \ $(cat /workspace/sha)\"\n"
+            env:
+            - name: HOME
+              value: /tmp
+            - name: GIT_REF
+              valueFrom:
+                configMapKeyRef:
+                  name: sfrag-config
+                  key: GIT_DEFAULT_BRANCH
+            - name: GITLAB_REPO_URL
+              valueFrom:
+                configMapKeyRef:
+                  name: sfrag-config
+                  key: GITLAB_REPO_URL
+            - name: GITLAB_DEPLOY_USER
+              valueFrom:
+                secretKeyRef:
+                  name: sfrag-gitlab
+                  key: GITLAB_DEPLOY_USER
+            - name: GITLAB_DEPLOY_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: sfrag-gitlab
+                  key: GITLAB_DEPLOY_TOKEN
+            resources:
+              requests:
+                cpu: 100m
+                memory: 128Mi
+              limits:
+                memory: 512Mi
+            securityContext:
+              allowPrivilegeEscalation: false
+              capabilities:
+                drop:
+                - ALL
+            volumeMounts:
+            - name: workspace
+              mountPath: /workspace
+            - name: tmp
+              mountPath: /tmp
+          containers:
+          - name: embed
+            image: sfrag
+            command:
+            - python
+            - -m
+            - sfrag.ingest
+            envFrom:
+            - configMapRef:
+                name: sfrag-config
+            env:
+            - name: REPO_DIR
+              value: /workspace/repo
+            - name: GIT_SHA_FILE
+              value: /workspace/sha
+            - name: REINDEX
+              value: 'false'
+            - name: PGUSER
+              valueFrom:
+                secretKeyRef:
+                  name: sfrag-db
+                  key: POSTGRES_USER
+            - name: PGPASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: sfrag-db
+                  key: POSTGRES_PASSWORD
+            - name: EMBEDDING_API_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: sfrag-llm
+                  key: EMBEDDING_API_KEY
+            resources:
+              requests:
+                cpu: 250m
+                memory: 512Mi
+              limits:
+                memory: 1Gi
+            securityContext:
+              allowPrivilegeEscalation: false
+              capabilities:
+                drop:
+                - ALL
+            volumeMounts:
+            - name: workspace
+              mountPath: /workspace
+              readOnly: true
+            - name: tmp
+              mountPath: /tmp
+          volumes:
+          - name: workspace
+            emptyDir:
+              sizeLimit: 2Gi
+          - name: tmp
+            emptyDir: {}

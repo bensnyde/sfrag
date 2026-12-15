@@ -1,0 +1,87 @@
+# Embedding Job, created per merge by GitLab CI (ci/rag.gitlab-ci.yml).
+# Placeholders __JOB_NAME__, __IMAGE__, __GIT_REF__, __REINDEX__ are filled in by CI.
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: __JOB_NAME__
+  namespace: sfrag
+  labels: {app.kubernetes.io/name: sfrag-embed, app.kubernetes.io/part-of: sfrag}
+spec:
+  backoffLimit: 2
+  activeDeadlineSeconds: 3600
+  ttlSecondsAfterFinished: 86400
+  template:
+    metadata:
+      labels: {app.kubernetes.io/name: sfrag-embed, app.kubernetes.io/part-of: sfrag}
+    spec:
+      restartPolicy: Never
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10001
+        fsGroup: 10001
+        seccompProfile: {type: RuntimeDefault}
+      initContainers:
+        - name: checkout
+          image: __IMAGE__
+          command: ["/bin/sh", "-c"]
+          args:
+            - |
+              set -eu
+              cd /workspace
+              git init -q repo && cd repo
+              git remote add origin "$GITLAB_REPO_URL"
+              # Credentials via a helper so the token never lands in .git/config or the process list.
+              git -c credential.helper='!f() { printf "username=%s\npassword=%s\n" "$GITLAB_DEPLOY_USER" "$GITLAB_DEPLOY_TOKEN"; }; f' \
+                  fetch -q --depth 1 origin "$GIT_REF"
+              git checkout -q FETCH_HEAD
+              git rev-parse HEAD > /workspace/sha
+              echo "checked out $(cat /workspace/sha)"
+          env:
+            - {name: HOME, value: /tmp}
+            - {name: GIT_REF, value: "__GIT_REF__"}
+            - name: GITLAB_REPO_URL
+              valueFrom: {configMapKeyRef: {name: sfrag-config, key: GITLAB_REPO_URL}}
+            - name: GITLAB_DEPLOY_USER
+              valueFrom: {secretKeyRef: {name: sfrag-gitlab, key: GITLAB_DEPLOY_USER}}
+            - name: GITLAB_DEPLOY_TOKEN
+              valueFrom: {secretKeyRef: {name: sfrag-gitlab, key: GITLAB_DEPLOY_TOKEN}}
+          resources:
+            requests: {cpu: 100m, memory: 128Mi}
+            limits: {memory: 512Mi}
+          securityContext:
+            allowPrivilegeEscalation: false
+            capabilities: {drop: ["ALL"]}
+          volumeMounts:
+            - {name: workspace, mountPath: /workspace}
+            - {name: tmp, mountPath: /tmp}
+      containers:
+        - name: embed
+          image: __IMAGE__
+          command: ["python", "-m", "sfrag.ingest"]
+          envFrom:
+            - configMapRef: {name: sfrag-config}
+          env:
+            - {name: REPO_DIR, value: /workspace/repo}
+            - {name: GIT_SHA_FILE, value: /workspace/sha}
+            - {name: REINDEX, value: "__REINDEX__"}
+            - name: PGUSER
+              valueFrom: {secretKeyRef: {name: sfrag-db, key: POSTGRES_USER}}
+            - name: PGPASSWORD
+              valueFrom: {secretKeyRef: {name: sfrag-db, key: POSTGRES_PASSWORD}}
+            - name: EMBEDDING_API_KEY
+              valueFrom: {secretKeyRef: {name: sfrag-llm, key: EMBEDDING_API_KEY}}
+          resources:
+            # Embedding happens in the LiteLLM proxy; this pod only chunks files and writes to Postgres.
+            requests: {cpu: 250m, memory: 512Mi}
+            limits: {memory: 1Gi}
+          securityContext:
+            allowPrivilegeEscalation: false
+            capabilities: {drop: ["ALL"]}
+          volumeMounts:
+            - {name: workspace, mountPath: /workspace, readOnly: true}
+            - {name: tmp, mountPath: /tmp}
+      volumes:
+        - name: workspace
+          emptyDir: {sizeLimit: 2Gi}
+        - name: tmp
+          emptyDir: {}
