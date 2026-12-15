@@ -1,8 +1,8 @@
 # One image for both the embedding Job and the query API.
 # Default build is slim: embeddings go through the LiteLLM proxy, so no torch or model weights.
 #   docker build -t sfrag .
-# To pull the base image from Artifactory:
-#   docker build --build-arg PYTHON_IMAGE=artifactory.example.com/docker-local/sfrag/python:3.12-slim -t sfrag .
+# To pull the base image via Artifactory's Docker Hub proxy:
+#   docker build --build-arg PYTHON_IMAGE=artifactory.example.com/combined_docker_local/library/python:3.12-slim -t sfrag .
 # To embed in-process instead (EMBEDDING_PROVIDER=local):
 #   docker build --build-arg INCLUDE_LOCAL_MODEL=true --build-arg EMBEDDING_MODEL=BAAI/bge-small-en-v1.5 -t sfrag .
 ARG PYTHON_IMAGE=python:3.12-slim

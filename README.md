@@ -5,8 +5,8 @@ flows, docs), backed by **pgvector in Kubernetes**. A **Kubernetes Job** indexes
 branch, and the **LiteLLM proxy** produces the embeddings (and, optionally, the `/ask` answers).
 
 ```
-merge to main ──► GitLab CI ──► build image (only if rag/ changed)
-                              ├─► kubectl apply -k   (pgvector StatefulSet, API, nightly CronJob)
+merge to main ──► GitLab CI ──► build & push sfrag image to Artifactory namespace (only if rag/ changed)
+                              ├─► kubectl apply -k   (pgvector via combined_docker_local proxy, sfrag from your namespace)
                               └─► create Job sfrag-embed-<pipeline>-<job>
                                     init: git fetch <commit> (deploy token)
                                     main: chunk → LiteLLM /embeddings → upsert into pgvector (incremental)
@@ -28,7 +28,6 @@ Devin / clients ──► sfrag-api (/mcp, /search) ──► LiteLLM /embedding
 | `k8s/optional/ingress.yaml` | Exposes the API/MCP endpoint outside the cluster |
 | `k8s/base/` | Namespace, ConfigMaps, pgvector StatefulSet + NetworkPolicy, API Deployment, nightly CronJob |
 | `k8s/jobs/embed-job.yaml` | Job template CI fills in per run |
-| `scripts/mirror-images.sh` | Mirrors required third-party images (`pgvector`, `python`, `k8s`, `docker`) into Artifactory |
 | `ci/rag.gitlab-ci.yml` | test → build → deploy → index |
 
 ## How indexing works
@@ -53,18 +52,9 @@ Devin / clients ──► sfrag-api (/mcp, /search) ──► LiteLLM /embedding
    include:
      - local: rag/ci/rag.gitlab-ci.yml
    ```
-2. **Artifactory registry.** All CI jobs and Kubernetes pods pull exclusively from your Artifactory namespace.
-   - Set `ARTIFACTORY_REGISTRY` (e.g. `artifactory.example.com`), `ARTIFACTORY_NAMESPACE` (e.g. `docker-local/sfrag`), and `UPSTREAM_REGISTRY` (e.g. `${ARTIFACTORY_REGISTRY}/dockerhub-remote`) in `ci/rag.gitlab-ci.yml` or CI/CD variables.
+2. **Artifactory registry.** Our own `sfrag` image is built and pushed to your Artifactory namespace (`ARTIFACTORY_NAMESPACE`), while public images (`pgvector`, `python`, `alpine/k8s`, `docker`) are pulled directly through your Artifactory Docker Hub proxy (`ARTIFACTORY_DOCKERHUB_PROXY`, default `combined_docker_local`) with no mirroring or seeding needed.
+   - Set `ARTIFACTORY_REGISTRY` (e.g. `artifactory.example.com`), `ARTIFACTORY_NAMESPACE` (your repo/namespace for `sfrag`), and `ARTIFACTORY_DOCKERHUB_PROXY` (default `combined_docker_local`) in `ci/rag.gitlab-ci.yml` or CI/CD variables.
    - Add masked CI/CD variables `ARTIFACTORY_USER`, `ARTIFACTORY_PASSWORD`, and `DOCKER_AUTH_CONFIG` (so GitLab Runner can pull job and service images from Artifactory).
-   - Seed your Artifactory namespace once from a machine/runner with access to your upstream/remote Docker Hub proxy:
-     ```bash
-     ARTIFACTORY_REGISTRY=artifactory.example.com \
-     ARTIFACTORY_NAMESPACE=docker-local/sfrag \
-     UPSTREAM_REGISTRY=artifactory.example.com/dockerhub-remote \
-     ARTIFACTORY_USER=... ARTIFACTORY_PASSWORD=... \
-       sh rag/scripts/mirror-images.sh
-     ```
-     When bumping image tags later, run the manual **`rag:mirror-images`** CI job.
 3. **Cluster access.** Install the [GitLab agent for Kubernetes](https://docs.gitlab.com/ee/user/clusters/agent/)
    and authorize it for this project. Set the CI/CD variable `KUBE_CONTEXT` to `<agent-project-path>:<agent-name>`.
    Set `KUBECTL_TAG` to the `alpine/k8s` tag that matches your cluster's minor version (default `1.36.7`).

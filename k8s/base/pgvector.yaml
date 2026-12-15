@@ -34,7 +34,7 @@ spec:
         - name: sfrag-artifactory
       containers:
         - name: postgres
-          image: pgvector/pgvector:0.8.7-pg16   # >= 0.8 needed for hnsw.iterative_scan; CI rewrites to Artifactory
+          image: pgvector/pgvector:0.8.7-pg16   # >= 0.8 needed for hnsw.iterative_scan; CI rewrites to Artifactory Docker Hub proxy (combined_docker_local)
           args:
             - -c
             - shared_buffers=512MB

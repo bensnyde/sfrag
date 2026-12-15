@@ -9,7 +9,9 @@
 # Cluster access uses the GitLab agent for Kubernetes. Set KUBE_CONTEXT as a CI/CD variable,
 # e.g. "your-group/salescloud:sfrag-agent" (<agent config project path>:<agent name>).
 #
-# All container images are mirrored into and pulled exclusively from Artifactory.
+# All container images are pulled from Artifactory:
+#   - our own `sfrag` image is built/pushed to ARTIFACTORY_NAMESPACE
+#   - public images (pgvector, python, alpine/k8s, docker) are pulled via ARTIFACTORY_DOCKERHUB_PROXY (combined_docker_local)
 # Configure these masked CI/CD variables in GitLab:
 #   ARTIFACTORY_USER, ARTIFACTORY_PASSWORD  - credentials to pull/push images in Artifactory
 #   DOCKER_AUTH_CONFIG                      - Docker auth JSON so GitLab Runner can pull job/service images from Artifactory
@@ -17,7 +19,7 @@
 variables:
   ARTIFACTORY_REGISTRY: artifactory.example.com
   ARTIFACTORY_NAMESPACE: docker-local/sfrag
-  UPSTREAM_REGISTRY: ${ARTIFACTORY_REGISTRY}/dockerhub-remote
+  ARTIFACTORY_DOCKERHUB_PROXY: combined_docker_local
   PGVECTOR_TAG: "0.8.7-pg16"
   PYTHON_TAG: "3.12-slim"
   KUBECTL_TAG: "1.36.7"
@@ -25,11 +27,11 @@ variables:
   TARGET_PLATFORM: linux/amd64
   RAG_NAMESPACE: sfrag
   RAG_IMAGE: "${ARTIFACTORY_REGISTRY}/${ARTIFACTORY_NAMESPACE}/sfrag"
-  PGVECTOR_IMAGE: "${ARTIFACTORY_REGISTRY}/${ARTIFACTORY_NAMESPACE}/pgvector:${PGVECTOR_TAG}"
-  PYTHON_IMAGE: "${ARTIFACTORY_REGISTRY}/${ARTIFACTORY_NAMESPACE}/python:${PYTHON_TAG}"
-  KUBECTL_IMAGE: "${ARTIFACTORY_REGISTRY}/${ARTIFACTORY_NAMESPACE}/k8s:${KUBECTL_TAG}"
-  DOCKER_IMAGE: "${ARTIFACTORY_REGISTRY}/${ARTIFACTORY_NAMESPACE}/docker:${DOCKER_TAG}"
-  DOCKER_DIND_IMAGE: "${ARTIFACTORY_REGISTRY}/${ARTIFACTORY_NAMESPACE}/docker:${DOCKER_TAG}-dind"
+  PGVECTOR_IMAGE: "${ARTIFACTORY_REGISTRY}/${ARTIFACTORY_DOCKERHUB_PROXY}/pgvector/pgvector:${PGVECTOR_TAG}"
+  PYTHON_IMAGE: "${ARTIFACTORY_REGISTRY}/${ARTIFACTORY_DOCKERHUB_PROXY}/library/python:${PYTHON_TAG}"
+  KUBECTL_IMAGE: "${ARTIFACTORY_REGISTRY}/${ARTIFACTORY_DOCKERHUB_PROXY}/alpine/k8s:${KUBECTL_TAG}"
+  DOCKER_IMAGE: "${ARTIFACTORY_REGISTRY}/${ARTIFACTORY_DOCKERHUB_PROXY}/library/docker:${DOCKER_TAG}"
+  DOCKER_DIND_IMAGE: "${ARTIFACTORY_REGISTRY}/${ARTIFACTORY_DOCKERHUB_PROXY}/library/docker:${DOCKER_TAG}-dind"
 
 .rag_tag: &rag_tag
   # Image tag = content hash of rag/, so it only changes when the RAG code changes.
@@ -42,22 +44,12 @@ variables:
   changes: [rag/**/*]
 
 .rag_kubectl:
-  # alpine/k8s mirrored to Artifactory; it has no `latest` tag, so match your cluster's minor version.
+  # alpine/k8s via Artifactory Docker Hub proxy; it has no `latest` tag, so match your cluster's minor version.
   image:
     name: ${KUBECTL_IMAGE}
     entrypoint: [""]
   before_script:
     - kubectl config use-context "$KUBE_CONTEXT"
-
-.rag_docker:
-  image: ${DOCKER_IMAGE}
-  services:
-    - name: ${DOCKER_DIND_IMAGE}
-      alias: docker
-  variables:
-    DOCKER_TLS_CERTDIR: "/certs"
-  before_script:
-    - printf '%s\n' "$ARTIFACTORY_PASSWORD" | docker login -u "$ARTIFACTORY_USER" --password-stdin "$ARTIFACTORY_REGISTRY"
 
 rag:test:
   stage: test
@@ -82,25 +74,18 @@ rag:test:
       changes: [rag/**/*]
     - *rag_on_main_when_changed
 
-rag:mirror-images:
-  stage: build
-  extends: .rag_docker
-  script:
-    - sh rag/scripts/mirror-images.sh
-  rules:
-    - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
-      when: manual
-      allow_failure: true
-    - if: $CI_PIPELINE_SOURCE == "merge_request_event"
-      when: manual
-      allow_failure: true
-
 rag:build:
   stage: build
-  extends: .rag_docker
+  image: ${DOCKER_IMAGE}
+  services:
+    - name: ${DOCKER_DIND_IMAGE}
+      alias: docker
+  variables:
+    DOCKER_TLS_CERTDIR: "/certs"
+  before_script:
+    - printf '%s\n' "$ARTIFACTORY_PASSWORD" | docker login -u "$ARTIFACTORY_USER" --password-stdin "$ARTIFACTORY_REGISTRY"
   script:
     - *rag_tag
-    - sh rag/scripts/mirror-images.sh pgvector
     - |
       if docker manifest inspect "${RAG_IMAGE}:${RAG_TAG}" >/dev/null 2>&1; then
         echo "image already exists, skipping build"
@@ -127,7 +112,7 @@ rag:deploy:
           newName: ${RAG_IMAGE}
           newTag: "${RAG_TAG}"
         - name: pgvector/pgvector
-          newName: ${ARTIFACTORY_REGISTRY}/${ARTIFACTORY_NAMESPACE}/pgvector
+          newName: ${ARTIFACTORY_REGISTRY}/${ARTIFACTORY_DOCKERHUB_PROXY}/pgvector/pgvector
           newTag: "${PGVECTOR_TAG}"
       EOF
     - kubectl apply -k .rag-overlay
